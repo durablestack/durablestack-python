@@ -4,6 +4,11 @@
 
 DurableStack provides reliable background jobs and recurring scheduling for Python applications.
 
+[![PyPI](https://img.shields.io/pypi/v/durablestack)](https://pypi.org/project/durablestack/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+[Website](https://durablestack.com) · [Documentation](https://docs.durablestack.com/docs/v1/python) · [Quick start](https://docs.durablestack.com/docs/v1/start-here/quick-start) · [Compare](https://durablestack.com/alternatives)
+
 ## Install
 
 ```bash
@@ -79,5 +84,6 @@ runtime = create_durable_stack(
 ## Project Links
 
 - Homepage: https://durablestack.com
-- Documentation: https://docs.durablestack.com
+- Documentation: https://docs.durablestack.com/docs/v1/python
+- Comparisons: https://durablestack.com/alternatives
 - Source: https://github.com/durablestackhq/durablestack-python

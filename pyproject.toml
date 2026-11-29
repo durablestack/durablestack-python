@@ -40,6 +40,8 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://durablestack.com"
+Documentation = "https://docs.durablestack.com/docs/v1/python"
+Comparisons = "https://durablestack.com/alternatives"
 Repository = "https://github.com/durablestackhq/durablestack-python"
 Issues = "https://github.com/durablestackhq/durablestack-python/issues"
 
