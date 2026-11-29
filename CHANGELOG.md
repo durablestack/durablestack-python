@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 - 2026-11-28
+
+### Packaging
+
+- Added Documentation and Comparisons project URLs, and README badges and links to the site and docs.
+
+
 ## 1.2.0 - 2026-11-17
 
 First stable release of the DurableStack Python runtime, versioned 1.2.0 to keep major.minor parity with the .NET and Node.js libraries.
