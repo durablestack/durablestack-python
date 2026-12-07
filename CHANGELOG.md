@@ -1,36 +1,72 @@
 # Changelog
 
-## Unreleased
+## 2.0.0 - 2026-12-07
+
+Lease fencing release. Versioned 2.0.0 for parity with the .NET and Node.js libraries, which ship the same fix.
 
 ### Fixed
 
-- A run reclaimed after its lease expired could keep executing on the old attempt with the same lease
-  ownership, so two attempts both passed the lease checks and both ran their side effects. Ownership
-  was tracked only by `worker_name` (by default the same value on every node), renewal failures were
-  only logged, and losing the lease did not stop the running handler.
+- A run that was reclaimed after its lease expired could keep running on the older attempt. Both attempts passed every lease check and both ran their side effects.
+  - Ownership was tracked only by `worker_name`, which by default is the same value on every node.
+  - Renewal failures were only logged.
+  - Losing the lease did not stop the running handler.
+
+### Breaking changes
+
+- `DurableJobStore` implementations must accept a `lease_token` keyword argument on `extend_lease`, `mark_succeeded` and `mark_failed`, and the runtime always passes it.
+  - Only the current lease token may extend, complete or fail a run.
+  - `claim_due_runs` must issue a new `lease_token` and increment `fencing_token` on every claim.
+  - The built-in providers already do all of this.
+- PostgreSQL 13 or later is required, because claims use `gen_random_uuid()`.
+- The default lease renewal interval is now `lease_duration / 3` (it was `lease_duration / 2`).
+- New lease settings are validated at startup. A configuration where `lease_renewal_interval + lease_renewal_timeout + lease_safety_margin` exceeds `lease_duration` raises `ValueError`.
 
 ### Added
 
-- Every claim (first run, retry, or reclaim) issues a new `lease_token` and a `fencing_token` that
-  increases on every claim. Both are on `JobRun` and on `JobContext`; `JobRun.reclaimed` marks a claim
-  that took over an expired lease.
-- `extend_lease`, `mark_succeeded`, and `mark_failed` accept an optional `lease_token` and reject a
-  write from any other attempt. The runtime always passes it.
-- `JobContext.cancellation` (`LeaseCancellation`) and `LeaseLostError`. On lease loss async handlers
-  are cancelled, the cancellation signal is set for sync handlers, and `stop_event` is set for
-  three-argument handlers.
-- Local lease deadline on the monotonic clock, enforced on a timer thread so a hung renewal call
-  cannot delay it.
-- Renewal retries with jittered exponential backoff and a per-call timeout.
-- `DurableStackOptions.lease_renewal_interval` (default `lease_duration / 3`),
-  `lease_renewal_timeout` (default interval / 2), and `lease_safety_margin` (default
-  `lease_duration / 4`), validated at startup.
-- `WARNING`/`ERROR` logs for renewal failures and stalls, lease loss, local-deadline cancellation,
-  discarded results, and reclaims of expired leases.
-- Schema version 2 for every provider: `lease_token` and `fencing_token` columns on the runs table,
-  added idempotently by the existing schema bootstrap.
+- Every claim (first run, retry or reclaim) issues a new `lease_token` and a `fencing_token` that goes up by one each time.
+  - Both are on `JobRun` and on `JobContext`, next to `run_id` and `attempt`.
+  - `JobRun.reclaimed` marks a claim that took over an expired lease.
+- `JobContext.cancellation` (`LeaseCancellation`) is set when the attempt loses its lease.
+  - `reason` is `"lease_lost"` when a renewal found the lease gone, or `"deadline_exceeded"` when no renewal was confirmed before the local lease deadline.
+  - `raise_if_cancelled()` raises `DurableStackLeaseLostError`.
+  - Async handlers are cancelled, and three-argument handlers also see `stop_event` set.
+- The local lease deadline (`last confirmed renewal + lease_duration - lease_safety_margin`) runs on the monotonic clock and is enforced on a timer thread, so a hung renewal call cannot delay it.
+- Renewals retry with jittered exponential backoff and use a per-call timeout.
+- New settings on `DurableStackOptions`:
+  - `lease_renewal_interval`, default `lease_duration / 3`
+  - `lease_renewal_timeout`, default interval / 2
+  - `lease_safety_margin`, default `max(interval, lease_duration / 4)`
+- New log messages on the `durablestack.core.processor` logger:
+  - WARNING: renewal failures and stalls, reclaims of expired leases, discarded results
+  - ERROR: lease loss and local-deadline cancellation
+- Schema version 2 for every provider adds `lease_token` and `fencing_token` columns to the runs table. The existing schema bootstrap applies it at startup, and existing rows get a fencing token of 0.
 
-### Changed
+### Upgrade
 
-- Default lease renewal interval is `lease_duration / 3` (was `lease_duration / 2`).
-- PostgreSQL provider requires PostgreSQL 13 or later (`gen_random_uuid()`).
+1. Upgrade every process that runs jobs against the same database before relying on fencing. The schema change is additive, so older processes keep working, but they do not check tokens.
+2. Use `context.fencing_token`, or `context.run_id` plus `context.attempt`, to make external writes idempotent. Store the fencing token with each write and reject a write whose token is lower than one already recorded.
+3. Sync handlers can't be interrupted. Check `context.cancellation.is_cancelled`, or call `context.cancellation.raise_if_cancelled()`, between units of work.
+4. Make sure your logging configuration captures the `durablestack.core.processor` logger at WARNING or above.
+5. Set a distinct `worker_name` per process so log lines identify the worker. Fencing no longer depends on it.
+
+## 1.3.0 - 2026-11-28
+
+### Packaging
+
+- Added Documentation and Comparisons project URLs, and README badges and links to the site and docs.
+
+
+## 1.2.0 - 2026-11-17
+
+First stable release of the DurableStack Python runtime, versioned 1.2.0 to keep major.minor parity with the .NET and Node.js libraries.
+
+### Fixed
+
+- PostgreSQL migrations failed for some table prefixes, including the default `durable_stack`, because the advisory lock key could exceed PostgreSQL's signed `bigint` range.
+- PostgreSQL job leases shorter than one second were rounded up to one second, so lease expiry did not match the other providers or the provider contract tests.
+
+### Packaging
+
+- Declared Production/Stable on PyPI.
+- Added an MIT `LICENSE` file.
+- Corrected GitHub repository URLs to the `durablestackhq` organization.
