@@ -24,7 +24,14 @@ from .constants import (
     EVENT_VERSION,
 )
 from .cron import get_next_occurrence_utc
-from .models import JobContext, JobRegistration, JobRun, LeaseCancellation, RecurringRegistration
+from .models import (
+    JobContext,
+    JobRegistration,
+    JobRun,
+    LeaseCancellation,
+    LeaseLossReason,
+    RecurringRegistration,
+)
 from .options import DurableStackOptions
 from .registry import InMemoryDurableJobRegistry
 from .utils import (
@@ -99,7 +106,7 @@ class DurableStackProcessor:
             previous = self._active_keepers.get(run.run_id)
             if previous is not None:
                 # This worker reclaimed a run it is still executing: stop the older local attempt now.
-                previous.mark_lost("the run was reclaimed by a newer attempt on this worker")
+                previous.mark_lost("lease_lost", "the run was reclaimed by a newer attempt on this worker")
             if run.reclaimed:
                 _logger.warning(
                     "Reclaimed run '%s' (job '%s') after its lease expired: attempt %d -> %d, "
@@ -208,7 +215,6 @@ class DurableStackProcessor:
 
         async def forward_runtime_stop() -> None:
             await stop_event.wait()
-            cancellation.cancel("runtime stopping")
             run_stop_event.set()
 
         stop_forwarder = asyncio.create_task(forward_runtime_stop())
@@ -527,7 +533,9 @@ class _LeaseKeeper:
         self._lease_seconds = to_seconds(options.lease_duration)
         self._interval = to_seconds(options.lease_renewal_interval or options.lease_duration / 3)
         self._timeout = to_seconds(options.lease_renewal_timeout or options.lease_duration / 6)
-        self._margin = to_seconds(options.lease_safety_margin or options.lease_duration / 4)
+        self._margin = to_seconds(
+            options.lease_safety_margin or max(options.lease_duration / 3, options.lease_duration / 4)
+        )
         self._deadline = claim_started_monotonic + self._lease_seconds - self._margin
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
@@ -574,8 +582,8 @@ class _LeaseKeeper:
                 # A renewal was confirmed after this timer was armed; a newer timer is pending.
                 return
         self.mark_lost(
+            "deadline_exceeded",
             "no lease renewal was confirmed before the local lease deadline",
-            deadline=True,
         )
 
     def _confirm(self, call_started_monotonic: float) -> None:
@@ -584,26 +592,26 @@ class _LeaseKeeper:
             self._deadline = max(self._deadline, candidate)
         self._arm_timer()
 
-    def mark_lost(self, reason: str, *, deadline: bool = False) -> None:
+    def mark_lost(self, reason: LeaseLossReason, detail: str) -> None:
         with self._lock:
             if self.lost or self._stopped:
                 return
             self.lost = True
-            self.lost_reason = reason
+            self.lost_reason = f"{reason}: {detail}"
             if self._timer is not None and threading.current_thread() is not self._timer:
                 self._timer.cancel()
-        self._cancellation.cancel(f"lease lost: {reason}")
+        self._cancellation.cancel(reason, detail)
         run = self._run
         _logger.error(
             "%s run '%s' (job '%s') attempt %d, fencing token %d on worker '%s': %s. "
             "Cancelling this attempt.",
-            "Local lease deadline reached for" if deadline else "Lease lost for",
+            "Local lease deadline reached for" if reason == "deadline_exceeded" else "Lease lost for",
             run.run_id,
             run.job_name,
             run.attempt,
             run.fencing_token,
             self._options.worker_name,
-            reason,
+            detail,
         )
         try:
             self._loop.call_soon_threadsafe(self._on_lost)
@@ -666,7 +674,10 @@ class _LeaseKeeper:
                         )
                     break
                 if renewed is False:
-                    self.mark_lost("renewal found the lease held by another attempt or the run no longer leased")
+                    self.mark_lost(
+                        "lease_lost",
+                        "renewal found the lease held by another attempt or the run no longer leased",
+                    )
                     return
 
                 failures += 1

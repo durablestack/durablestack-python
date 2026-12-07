@@ -73,7 +73,7 @@ Handlers that take a context receive these values on `JobContext`:
 | `attempt` | Attempt number for this run (1-based). |
 | `lease_token` | Random token for this attempt's lease. Changes on every claim. |
 | `fencing_token` | Integer that increases on every claim. Later attempts always have a higher value. |
-| `cancellation` | `LeaseCancellation` signal, set when this attempt must stop. |
+| `cancellation` | `LeaseCancellation` signal, set when this attempt loses its lease. `reason` is `"lease_lost"` or `"deadline_exceeded"`. |
 
 Use the fencing token to make external side effects idempotent: store it with each write and reject
 writes that carry a lower value than one already recorded for the same item.
@@ -97,7 +97,7 @@ When an attempt loses its lease it is stopped:
   it. The deadline runs on its own timer thread, so it still fires if a renewal call hangs.
 - Async handlers are cancelled with `asyncio.CancelledError`. Sync handlers run in a worker thread and
   cannot be interrupted; they should check `context.cancellation.is_cancelled`, call
-  `context.cancellation.raise_if_cancelled()` (raises `LeaseLostError`), or wait on
+  `context.cancellation.raise_if_cancelled()` (raises `DurableStackLeaseLostError`), or wait on
   `context.cancellation.wait(timeout)` between units of work.
 - Three-argument handlers `(payload, context, stop_event)` also see `stop_event` set on lease loss.
 - The result of an attempt that lost its lease is discarded and logged.
@@ -109,7 +109,7 @@ Renewal settings on `DurableStackOptions` (validated at startup):
 | `lease_duration` | 30s | |
 | `lease_renewal_interval` | `lease_duration / 3` | Must be less than `lease_duration`. |
 | `lease_renewal_timeout` | `lease_renewal_interval / 2` | Per renewal call; must not exceed the interval. |
-| `lease_safety_margin` | `lease_duration / 4` | `interval + timeout + margin` must not exceed `lease_duration`. |
+| `lease_safety_margin` | `max(lease_renewal_interval, lease_duration / 4)` | `interval + timeout + margin` must not exceed `lease_duration`. |
 
 Failed or timed-out renewals are retried with jittered exponential backoff until the local deadline.
 Renewal failures and stalls are logged at `WARNING`, lease loss and local-deadline cancellation at

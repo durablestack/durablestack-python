@@ -67,33 +67,48 @@ class EnqueueResult:
     run_id: str
 
 
-class LeaseLostError(RuntimeError):
-    """Raised by ``LeaseCancellation.raise_if_cancelled`` once this attempt no longer owns its lease."""
+LeaseLossReason: TypeAlias = Literal["lease_lost", "deadline_exceeded"]
+"""``lease_lost``: a renewal found the lease held by a newer attempt or the run no longer leased.
+``deadline_exceeded``: no renewal was confirmed before the local lease deadline."""
 
-    def __init__(self, run_id: str, attempt: int, fencing_token: int, reason: str) -> None:
+
+class DurableStackLeaseLostError(RuntimeError):
+    """This attempt no longer owns its lease and must stop."""
+
+    def __init__(
+        self,
+        run_id: str,
+        attempt: int,
+        fencing_token: int,
+        reason: LeaseLossReason,
+        detail: str | None = None,
+    ) -> None:
         super().__init__(
-            f"Run '{run_id}' attempt {attempt} (fencing token {fencing_token}) must stop: {reason}"
+            f"Run '{run_id}' attempt {attempt} (fencing token {fencing_token}) lost its lease "
+            f"({reason}){': ' + detail if detail else ''}"
         )
         self.run_id = run_id
         self.attempt = attempt
         self.fencing_token = fencing_token
-        self.reason = reason
+        self.reason: LeaseLossReason = reason
+        self.detail = detail
 
 
 class LeaseCancellation:
-    """Thread-safe signal that tells a running attempt to stop.
+    """Thread-safe signal that tells a running attempt to stop because it lost its lease.
 
-    It is set when the lease is lost (a renewal found another owner or the run gone), when the
-    worker could not confirm a renewal before its local lease deadline, or when the runtime stops.
-    Async handlers are also cancelled with ``asyncio.CancelledError`` on lease loss; sync handlers
-    run in a worker thread and must check this signal themselves.
+    It is set when a renewal finds the lease gone (``reason == "lease_lost"``) or when the worker
+    could not confirm a renewal before its local lease deadline (``reason == "deadline_exceeded"``).
+    Async handlers are also cancelled with ``asyncio.CancelledError``; sync handlers run in a worker
+    thread and must check this signal themselves.
     """
 
-    __slots__ = ("_attempt", "_event", "_fencing_token", "_lock", "_reason", "_run_id")
+    __slots__ = ("_attempt", "_detail", "_event", "_fencing_token", "_lock", "_reason", "_run_id")
 
     def __init__(self, run_id: str = "", attempt: int = 0, fencing_token: int = 0) -> None:
         self._event = threading.Event()
-        self._reason: str | None = None
+        self._reason: LeaseLossReason | None = None
+        self._detail: str | None = None
         self._lock = threading.Lock()
         self._run_id = run_id
         self._attempt = attempt
@@ -104,8 +119,20 @@ class LeaseCancellation:
         return self._event.is_set()
 
     @property
-    def reason(self) -> str | None:
+    def reason(self) -> LeaseLossReason | None:
         return self._reason
+
+    @property
+    def detail(self) -> str | None:
+        return self._detail
+
+    @property
+    def error(self) -> DurableStackLeaseLostError | None:
+        if self._reason is None:
+            return None
+        return DurableStackLeaseLostError(
+            self._run_id, self._attempt, self._fencing_token, self._reason, self._detail
+        )
 
     def wait(self, timeout: float | None = None) -> bool:
         """Block the calling thread until cancelled or ``timeout`` elapses. Returns ``is_cancelled``."""
@@ -113,16 +140,18 @@ class LeaseCancellation:
         return self._event.wait(timeout)
 
     def raise_if_cancelled(self) -> None:
-        if self._event.is_set():
-            raise LeaseLostError(self._run_id, self._attempt, self._fencing_token, self._reason or "cancelled")
+        error = self.error
+        if error is not None:
+            raise error
 
-    def cancel(self, reason: str) -> bool:
-        """Set the signal. Returns True only for the first call; later reasons are ignored."""
+    def cancel(self, reason: LeaseLossReason, detail: str | None = None) -> bool:
+        """Set the signal. Returns True only for the first call; later calls are ignored."""
 
         with self._lock:
             if self._event.is_set():
                 return False
             self._reason = reason
+            self._detail = detail
             self._event.set()
             return True
 

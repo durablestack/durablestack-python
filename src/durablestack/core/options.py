@@ -68,7 +68,8 @@ class DurableStackOptions:
     lease_safety_margin: timedelta | None = None
     """The attempt is cancelled locally when no renewal has been confirmed by
     ``last confirmed renewal + lease_duration - lease_safety_margin`` (monotonic clock),
-    before another worker could reclaim the run. Defaults to ``lease_duration / 4``."""
+    before another worker could reclaim the run. Defaults to
+    ``max(lease_renewal_interval, lease_duration / 4)``."""
     max_concurrent_runs: int = 4
     claim_batch_size: int = 8
     shutdown_drain_timeout: timedelta = timedelta(seconds=30)
@@ -144,7 +145,7 @@ def _resolve_lease_renewal(value: DurableStackOptions) -> DurableStackOptions:
     lease = value.lease_duration
     interval = value.lease_renewal_interval if value.lease_renewal_interval is not None else lease / 3
     timeout = value.lease_renewal_timeout if value.lease_renewal_timeout is not None else interval / 2
-    margin = value.lease_safety_margin if value.lease_safety_margin is not None else lease / 4
+    margin = value.lease_safety_margin if value.lease_safety_margin is not None else max(interval, lease / 4)
 
     if interval <= timedelta(0):
         raise ValueError("lease_renewal_interval must be greater than 0")

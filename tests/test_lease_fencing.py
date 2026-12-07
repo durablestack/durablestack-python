@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from durablestack.core.event_sink import InMemoryEventSink
-from durablestack.core.models import JobContext, LeaseLostError
+from durablestack.core.models import DurableStackLeaseLostError, JobContext
 from durablestack.core.options import DurableStackOptions, RetryOptions, normalize_options
 from durablestack.providers.inmemory import InMemoryDurableJobStore
 from durablestack.runtime.factory import create_durable_stack_with_store
@@ -186,11 +186,20 @@ async def test_sqlite_upgrade_from_v1_schema_adds_fencing_columns(tmp_path: Any)
 # --- options ---------------------------------------------------------------------------------
 
 
+def test_safety_margin_default_is_at_least_a_quarter_of_the_lease() -> None:
+    resolved = normalize_options(
+        DurableStackOptions(
+            lease_duration=timedelta(seconds=60), lease_renewal_interval=timedelta(seconds=6)
+        )
+    )
+    assert resolved.lease_safety_margin == timedelta(seconds=15)
+
+
 def test_lease_renewal_defaults_are_derived_from_lease_duration() -> None:
     resolved = normalize_options(DurableStackOptions(lease_duration=timedelta(seconds=30)))
     assert resolved.lease_renewal_interval == timedelta(seconds=10)
     assert resolved.lease_renewal_timeout == timedelta(seconds=5)
-    assert resolved.lease_safety_margin == timedelta(seconds=7.5)
+    assert resolved.lease_safety_margin == timedelta(seconds=10)
 
 
 @pytest.mark.parametrize(
@@ -201,6 +210,7 @@ def test_lease_renewal_defaults_are_derived_from_lease_duration() -> None:
         {"lease_renewal_timeout": timedelta(seconds=11)},
         {"lease_safety_margin": timedelta(seconds=0)},
         {"lease_renewal_interval": timedelta(seconds=20), "lease_renewal_timeout": timedelta(seconds=5)},
+        {"lease_renewal_interval": timedelta(seconds=13)},  # margin defaults to the interval
     ],
 )
 def test_invalid_lease_renewal_settings_are_rejected(overrides: dict[str, Any]) -> None:
@@ -280,9 +290,12 @@ async def test_renewal_finding_lease_taken_cancels_old_attempt_immediately(
         await _wait_for(lambda: bool(cancelled_at), timeout=3)
         assert cancelled_at[0] - reclaimed_at < 1.6
         assert old.cancellation.is_cancelled
-        assert "another attempt" in (old.cancellation.reason or "")
-        with pytest.raises(LeaseLostError):
+        assert old.cancellation.reason == "lease_lost"
+        assert "another attempt" in (old.cancellation.detail or "")
+        with pytest.raises(DurableStackLeaseLostError) as raised:
             old.cancellation.raise_if_cancelled()
+        assert raised.value.reason == "lease_lost"
+        assert raised.value.fencing_token == 1
     finally:
         await runtime.stop()
 
@@ -323,11 +336,11 @@ async def test_renewal_failures_cancel_at_local_deadline_before_lease_expiry(
     finally:
         await runtime.stop()
 
-    # lease 0.6s, margin 0.15s -> cancelled ~0.45s after claim, before the lease could expire.
+    # lease 0.6s, margin 0.2s -> cancelled ~0.4s after claim, before the lease could expire.
     elapsed = cancelled_at[0] - started_at[0]
     assert elapsed < 0.6
     assert store.renew_calls >= 2  # retried with backoff before giving up
-    assert "local lease deadline" in (contexts[0].cancellation.reason or "")
+    assert contexts[0].cancellation.reason == "deadline_exceeded"
     messages = [r.getMessage() for r in caplog.records]
     assert any("failed" in m and "simulated renewal failure" in m for m in messages)
     assert any("Local lease deadline reached" in m for m in messages)
@@ -362,7 +375,7 @@ async def test_stalled_renewal_times_out_and_deadline_cancels(caplog: pytest.Log
         await runtime.stop()
 
     assert cancelled_at[0] - started_at[0] < 0.6
-    assert "local lease deadline" in (contexts[0].cancellation.reason or "")
+    assert contexts[0].cancellation.reason == "deadline_exceeded"
     assert any("stalled" in r.getMessage() for r in caplog.records)
 
 
