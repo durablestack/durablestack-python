@@ -6,7 +6,9 @@ import sqlite3
 
 from .table_names import SqliteTableNames, resolve_sqlite_table_names
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+_BASE_SCHEMA_VERSION = 1
+_LEASE_FENCING_SCHEMA_VERSION = 2
 
 
 def _q(name: str) -> str:
@@ -23,7 +25,7 @@ def migrate_sqlite(connection: sqlite3.Connection, table_prefix: str | None) -> 
 def verify_sqlite_schema(connection: sqlite3.Connection, tables: SqliteTableNames) -> None:
     probes = [
         f"select job_name, cron_expression, time_zone, next_run_at_utc from {_q(tables.jobs)} limit 1",
-        f"select id, job_name, status, scheduled_for_utc, attempt, max_attempts from {_q(tables.runs)} limit 1",
+        f"select id, job_name, status, scheduled_for_utc, attempt, max_attempts, lease_token, fencing_token from {_q(tables.runs)} limit 1",
         f"select version, applied_at_utc from {_q(tables.migrations)} limit 1",
         f"select command_id, status, recorded_at_utc from {_q(tables.runtime_command_receipts)} limit 1",
     ]
@@ -45,9 +47,10 @@ def _apply_sqlite_migrations(connection: sqlite3.Connection, tables: SqliteTable
 
         exists = connection.execute(
             f"select version from {_q(tables.migrations)} where version = ?",
-            (SCHEMA_VERSION,),
+            (_BASE_SCHEMA_VERSION,),
         ).fetchone()
         if exists is not None:
+            _apply_sqlite_lease_fencing(connection, tables)
             connection.commit()
             return
 
@@ -131,9 +134,32 @@ def _apply_sqlite_migrations(connection: sqlite3.Connection, tables: SqliteTable
             values (?, strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
             on conflict(version) do nothing
             """,
-            (SCHEMA_VERSION,),
+            (_BASE_SCHEMA_VERSION,),
         )
+        _apply_sqlite_lease_fencing(connection, tables)
         connection.commit()
     except Exception:
         connection.rollback()
         raise
+
+
+def _apply_sqlite_lease_fencing(connection: sqlite3.Connection, tables: SqliteTableNames) -> None:
+    """Schema v2: per-claim lease token and monotonically increasing fencing token. Idempotent."""
+
+    columns = {
+        str(row[1]) for row in connection.execute(f"pragma table_info({_q(tables.runs)})").fetchall()
+    }
+    if "lease_token" not in columns:
+        connection.execute(f"alter table {_q(tables.runs)} add column lease_token text null")
+    if "fencing_token" not in columns:
+        connection.execute(
+            f"alter table {_q(tables.runs)} add column fencing_token integer not null default 0"
+        )
+    connection.execute(
+        f"""
+        insert into {_q(tables.migrations)} (version, applied_at_utc)
+        values (?, strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+        on conflict(version) do nothing
+        """,
+        (_LEASE_FENCING_SCHEMA_VERSION,),
+    )

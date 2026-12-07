@@ -6,7 +6,9 @@ from typing import Any
 
 from .table_names import MySqlTableNames, resolve_mysql_table_names
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+_BASE_SCHEMA_VERSION = 1
+_LEASE_FENCING_SCHEMA_VERSION = 2
 
 
 def _q(name: str) -> str:
@@ -23,7 +25,7 @@ def migrate_mysql(connection: Any, table_prefix: str | None) -> MySqlTableNames:
 def verify_mysql_schema(connection: Any, tables: MySqlTableNames) -> None:
     probes = [
         f"select job_name, cron_expression, time_zone, next_run_at_utc from {_q(tables.jobs)} limit 1",
-        f"select id, job_name, status, scheduled_for_utc, attempt, max_attempts from {_q(tables.runs)} limit 1",
+        f"select id, job_name, status, scheduled_for_utc, attempt, max_attempts, lease_token, fencing_token from {_q(tables.runs)} limit 1",
         f"select version, applied_at_utc from {_q(tables.migrations)} limit 1",
         f"select command_id, status, recorded_at_utc from {_q(tables.runtime_command_receipts)} limit 1",
     ]
@@ -54,9 +56,10 @@ def _apply_mysql_migrations(connection: Any, table_prefix: str | None, tables: M
 
             cursor.execute(
                 f"select version from {_q(tables.migrations)} where version = %s",
-                (SCHEMA_VERSION,),
+                (_BASE_SCHEMA_VERSION,),
             )
             if cursor.fetchone() is not None:
+                _apply_mysql_lease_fencing(cursor, tables)
                 connection.commit()
                 return
 
@@ -124,9 +127,37 @@ def _apply_mysql_migrations(connection: Any, table_prefix: str | None, tables: M
                 values (%s, utc_timestamp(6))
                 on duplicate key update version = values(version)
                 """,
-                (SCHEMA_VERSION,),
+                (_BASE_SCHEMA_VERSION,),
             )
+            _apply_mysql_lease_fencing(cursor, tables)
         connection.commit()
     finally:
         with connection.cursor() as cursor:
             cursor.execute("select release_lock(%s)", (lock_name,))
+
+
+def _apply_mysql_lease_fencing(cursor: Any, tables: MySqlTableNames) -> None:
+    """Schema v2: per-claim lease token and monotonically increasing fencing token. Idempotent."""
+
+    cursor.execute(
+        """
+        select column_name as column_name
+        from information_schema.columns
+        where table_schema = database() and table_name = %s
+        """,
+        (tables.runs,),
+    )
+    rows = cursor.fetchall() or []
+    columns = {str(next(iter(row.values()))).lower() for row in rows}
+    if "lease_token" not in columns:
+        cursor.execute(f"alter table {_q(tables.runs)} add column lease_token varchar(64) null")
+    if "fencing_token" not in columns:
+        cursor.execute(f"alter table {_q(tables.runs)} add column fencing_token bigint not null default 0")
+    cursor.execute(
+        f"""
+        insert into {_q(tables.migrations)} (version, applied_at_utc)
+        values (%s, utc_timestamp(6))
+        on duplicate key update version = values(version)
+        """,
+        (_LEASE_FENCING_SCHEMA_VERSION,),
+    )

@@ -8,7 +8,9 @@ import asyncpg
 
 from .table_names import PostgresTableNames, resolve_postgres_table_names
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+_BASE_SCHEMA_VERSION = 1
+_LEASE_FENCING_SCHEMA_VERSION = 2
 
 
 def _q(name: str) -> str:
@@ -34,7 +36,7 @@ async def migrate_postgres(pool: asyncpg.Pool, table_prefix: str | None) -> None
 async def verify_postgres_schema(pool: asyncpg.Pool, tables: PostgresTableNames) -> None:
     probes = [
         f"select job_name, cron_expression, time_zone, next_run_at_utc from {_q(tables.jobs)} limit 1",
-        f"select id, job_name, status, scheduled_for_utc, attempt, max_attempts from {_q(tables.runs)} limit 1",
+        f"select id, job_name, status, scheduled_for_utc, attempt, max_attempts, lease_token, fencing_token from {_q(tables.runs)} limit 1",
         f"select version, applied_at_utc from {_q(tables.migrations)} limit 1",
         f"select command_id, status, recorded_at_utc from {_q(tables.runtime_command_receipts)} limit 1",
     ]
@@ -65,9 +67,10 @@ async def _apply_postgres_migrations(
 
         existing = await conn.fetchrow(
             f"select version from {_q(tables.migrations)} where version = $1",
-            SCHEMA_VERSION,
+            _BASE_SCHEMA_VERSION,
         )
         if existing is not None:
+            await _apply_postgres_lease_fencing(conn, tables)
             return
 
         await conn.execute(
@@ -151,5 +154,26 @@ async def _apply_postgres_migrations(
             values ($1, now())
             on conflict (version) do nothing;
             """,
-            SCHEMA_VERSION,
+            _BASE_SCHEMA_VERSION,
         )
+        await _apply_postgres_lease_fencing(conn, tables)
+
+
+async def _apply_postgres_lease_fencing(conn: asyncpg.Connection, tables: PostgresTableNames) -> None:
+    """Schema v2: per-claim lease token and monotonically increasing fencing token. Idempotent."""
+
+    await conn.execute(
+        f"""
+        alter table {_q(tables.runs)}
+          add column if not exists lease_token text null,
+          add column if not exists fencing_token bigint not null default 0;
+        """
+    )
+    await conn.execute(
+        f"""
+        insert into {_q(tables.migrations)} (version, applied_at_utc)
+        values ($1, now())
+        on conflict (version) do nothing;
+        """,
+        _LEASE_FENCING_SCHEMA_VERSION,
+    )

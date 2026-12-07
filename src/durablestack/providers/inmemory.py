@@ -21,6 +21,12 @@ from durablestack.core.models import (
 from durablestack.core.utils import ensure_utc, generate_id, utc_now
 
 
+def _owns_lease(run: JobRun, worker_name: str, lease_token: str | None) -> bool:
+    if run.status != RUN_STATUS_LEASED or run.leased_by != worker_name:
+        return False
+    return lease_token is None or run.lease_token == lease_token
+
+
 def _is_active(status: str) -> bool:
     return status in {RUN_STATUS_PENDING, RUN_STATUS_LEASED}
 
@@ -58,6 +64,7 @@ class InMemoryDurableJobStore:
             due_at_utc=due_at_utc,
             leased_by=None,
             lease_expires_at_utc=None,
+            lease_token=None,
             started_at_utc=None,
             completed_at_utc=None,
             last_error=None,
@@ -132,6 +139,9 @@ class InMemoryDurableJobStore:
                 lease_expires_at_utc=now + lease_duration,
                 started_at_utc=run.started_at_utc or now,
                 completed_at_utc=None,
+                lease_token=generate_id(),
+                fencing_token=run.fencing_token + 1,
+                reclaimed=run.status == RUN_STATUS_LEASED,
             )
             self._runs[run.run_id] = updated
             claimed.append(updated)
@@ -144,28 +154,36 @@ class InMemoryDurableJobStore:
         worker_name: str,
         lease_duration: timedelta,
         now_utc: datetime,
+        lease_token: str | None = None,
     ) -> bool:
         now = ensure_utc(now_utc)
         run = self._runs.get(run_id)
         if run is None:
             return False
-        if run.status != RUN_STATUS_LEASED or run.leased_by != worker_name:
+        if not _owns_lease(run, worker_name, lease_token):
             return False
         self._runs[run_id] = replace(run, lease_expires_at_utc=now + lease_duration)
         return True
 
-    async def mark_succeeded(self, run_id: str, worker_name: str, completed_at_utc: datetime) -> bool:
+    async def mark_succeeded(
+        self,
+        run_id: str,
+        worker_name: str,
+        completed_at_utc: datetime,
+        lease_token: str | None = None,
+    ) -> bool:
         completed_at = ensure_utc(completed_at_utc)
         run = self._runs.get(run_id)
         if run is None:
             return False
-        if run.status != RUN_STATUS_LEASED or run.leased_by != worker_name:
+        if not _owns_lease(run, worker_name, lease_token):
             return False
         self._runs[run_id] = replace(
             run,
             status=RUN_STATUS_SUCCEEDED,
             leased_by=None,
             lease_expires_at_utc=None,
+            lease_token=None,
             completed_at_utc=completed_at,
             last_error=None,
         )
@@ -179,12 +197,13 @@ class InMemoryDurableJobStore:
         completed_at_utc: datetime,
         should_retry: bool,
         retry_at_utc: datetime | None,
+        lease_token: str | None = None,
     ) -> bool:
         completed_at = ensure_utc(completed_at_utc)
         run = self._runs.get(run_id)
         if run is None:
             return False
-        if run.status != RUN_STATUS_LEASED or run.leased_by != worker_name:
+        if not _owns_lease(run, worker_name, lease_token):
             return False
 
         retry_at = ensure_utc(retry_at_utc) if retry_at_utc is not None else None
@@ -195,6 +214,7 @@ class InMemoryDurableJobStore:
                 due_at_utc=retry_at,
                 leased_by=None,
                 lease_expires_at_utc=None,
+                lease_token=None,
                 completed_at_utc=None,
                 last_error=error_message,
             )
@@ -205,6 +225,7 @@ class InMemoryDurableJobStore:
             status=RUN_STATUS_FAILED,
             leased_by=None,
             lease_expires_at_utc=None,
+            lease_token=None,
             completed_at_utc=completed_at,
             last_error=error_message,
         )
@@ -223,6 +244,7 @@ class InMemoryDurableJobStore:
             status=RUN_STATUS_FAILED,
             leased_by=None,
             lease_expires_at_utc=None,
+            lease_token=None,
             completed_at_utc=completed_at,
             last_error=reason,
         )
@@ -298,6 +320,7 @@ class InMemoryDurableJobStore:
             due_at_utc=recurring.next_run_at_utc,
             leased_by=None,
             lease_expires_at_utc=None,
+            lease_token=None,
             started_at_utc=None,
             completed_at_utc=None,
             last_error=None,

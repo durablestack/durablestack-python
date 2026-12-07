@@ -52,7 +52,13 @@ class DurableJobStore(Protocol):
         batch_size: int,
         lease_duration: timedelta,
         now_utc: datetime,
-    ) -> list[JobRun]: ...
+    ) -> list[JobRun]:
+        """Claim due or lease-expired runs.
+
+        Every claimed run must carry a new ``lease_token`` and a ``fencing_token`` one higher than the
+        run's previous value, written in the same statement/transaction as the claim.
+        """
+        ...
 
     async def extend_lease(
         self,
@@ -60,9 +66,18 @@ class DurableJobStore(Protocol):
         worker_name: str,
         lease_duration: timedelta,
         now_utc: datetime,
-    ) -> bool: ...
+        lease_token: str | None = None,
+    ) -> bool:
+        """Extend the lease. When ``lease_token`` is given, only the holder of that token may extend."""
+        ...
 
-    async def mark_succeeded(self, run_id: str, worker_name: str, completed_at_utc: datetime) -> bool: ...
+    async def mark_succeeded(
+        self,
+        run_id: str,
+        worker_name: str,
+        completed_at_utc: datetime,
+        lease_token: str | None = None,
+    ) -> bool: ...
 
     async def mark_failed(
         self,
@@ -72,6 +87,7 @@ class DurableJobStore(Protocol):
         completed_at_utc: datetime,
         should_retry: bool,
         retry_at_utc: datetime | None,
+        lease_token: str | None = None,
     ) -> bool: ...
 
     async def cancel_run(self, run_id: str, reason: str, completed_at_utc: datetime) -> bool: ...

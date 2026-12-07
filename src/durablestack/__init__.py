@@ -7,6 +7,7 @@ from .core.constants import (
     RUNTIME_CONTROL_COMMAND_TYPES,
     RUNTIME_CONTROL_RECEIPT_STATUSES,
 )
+from .core.models import JobContext, LeaseCancellation, LeaseLostError
 from .core.options import DurableStackOptions, normalize_options
 from .mysql.runtime import create_durable_stack_mysql
 from .mysql.types import MySqlDurableStackOptions
@@ -25,6 +26,9 @@ __all__ = [
     "RUNTIME_CONTROL_RECEIPT_STATUSES",
     "RUN_STATUSES",
     "DurableStackOptions",
+    "JobContext",
+    "LeaseCancellation",
+    "LeaseLostError",
     "MySqlDurableStackOptions",
     "PostgresDurableStackOptions",
     "SqlServerDurableStackOptions",
