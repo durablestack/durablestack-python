@@ -240,16 +240,22 @@ class DurableStackProcessor:
             )
             if keeper.lost:
                 on_lease_lost()
+            handler_returned = False
             try:
                 await handler_task
+                handler_returned = True
             except asyncio.CancelledError:
                 current = asyncio.current_task()
                 if not keeper.lost or (current is not None and current.cancelling() > 0):
                     raise
 
-            if keeper.lost:
+            if keeper.lost and not (handler_returned and keeper.lost_code == "deadline_exceeded"):
+                # The handler was cancelled, or the lease was taken by another attempt.
                 self._log_discarded_result(run, keeper.lost_reason)
                 return
+            # A handler that returned normally has finished its work. After a local deadline
+            # abort the lease may still be ours in the store, so the token-guarded write below
+            # records success only if no other claim happened, instead of re-running the work.
 
             marked = await self.store.mark_succeeded(
                 run.run_id,
@@ -544,6 +550,7 @@ class _LeaseKeeper:
         self._renew_task: asyncio.Task[None] | None = None
         self.lost = False
         self.lost_reason: str | None = None
+        self.lost_code: LeaseLossReason | None = None
 
     def start(self) -> None:
         self._arm_timer()
@@ -598,6 +605,7 @@ class _LeaseKeeper:
                 return
             self.lost = True
             self.lost_reason = f"{reason}: {detail}"
+            self.lost_code = reason
             if self._timer is not None and threading.current_thread() is not self._timer:
                 self._timer.cancel()
         self._cancellation.cancel(reason, detail)
