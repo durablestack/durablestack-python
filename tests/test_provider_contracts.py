@@ -143,21 +143,9 @@ async def test_provider_contract_lease_fence_rejects_stale_completion(
 async def test_provider_contract_reclaim_issues_new_token_and_rejects_stale_token(
     provider: str,
     tmp_path: Path,
-    request: pytest.FixtureRequest,
 ) -> None:
     from test_lease_fencing import _assert_reclaim_fences_old_attempt
 
-    if provider == "mysql":
-        request.applymarker(
-            pytest.mark.xfail(
-                reason=(
-                    "The MySQL store is broken on main: it uses pymysql cursors as async context "
-                    "managers (TypeError). Fencing is covered once that store is fixed."
-                ),
-                raises=TypeError,
-                strict=True,
-            )
-        )
     handle = await _create_store(provider, tmp_path)
     try:
         await _assert_reclaim_fences_old_attempt(handle.store)

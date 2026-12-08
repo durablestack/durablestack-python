@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- MySQL: every store operation failed with `TypeError: 'DictCursor' object does not support the asynchronous context manager protocol`, because pymysql cursors were used in `async with`. Each operation now takes the store lock with `async with self._lock:` and opens the cursor with a plain `with` block.
+- MySQL: a guarded write that set the same values as the stored row (for example a lease renewal with the same expiry) reported 0 affected rows, so a renewal by the current lease holder looked like a lost lease. The MySQL connection now uses `CLIENT.FOUND_ROWS`, so affected-row counts report matched rows.
+- MySQL: the claim path that fails a run which is out of attempts now clears `lease_token`, matching PostgreSQL.
+- After the local lease deadline (`deadline_exceeded`), a handler that still returned normally now has its result recorded through the token-guarded completion write, if no other attempt has claimed the run. Before, the result was discarded and the run was re-run. If another attempt holds the lease, or the handler was cancelled, the result is still discarded. This matches the .NET and Node.js libraries.
+
 ## 2.0.0 - 2026-12-07
 
 Lease fencing release. Versioned 2.0.0 for parity with the .NET and Node.js libraries, which ship the same fix.

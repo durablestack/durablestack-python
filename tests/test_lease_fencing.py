@@ -635,3 +635,65 @@ async def test_stale_attempt_completion_is_rejected_end_to_end() -> None:
         assert stored.fencing_token == 2
     finally:
         await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_handler_that_finishes_after_local_deadline_still_records_success() -> None:
+    """deadline_exceeded + handler returned normally: the token-guarded completion is still tried."""
+
+    store = FlakyStore(renew_behavior=lambda _n: "raise")
+    runtime = create_durable_stack_with_store(
+        store=store,
+        options=_options(
+            retry=RetryOptions(max_attempts=3, delay=timedelta(seconds=0), jitter_enabled=False)
+        ),
+    )
+    contexts: list[JobContext] = []
+
+    def handler(payload: object, context: JobContext) -> None:
+        # Sync handlers run in a worker thread and are not interrupted by the deadline.
+        contexts.append(context)
+        context.cancellation.wait(timeout=5)
+        time.sleep(0.05)
+
+    runtime.register_job("finish-after-deadline", handler)
+    await runtime.start()
+    try:
+        run_id = await runtime.enqueue("finish-after-deadline", None)
+
+        async def succeeded() -> bool:
+            run = await store.get_run(run_id)
+            return run is not None and run.status == "succeeded"
+
+        deadline = time.monotonic() + 4
+        while not await succeeded():
+            assert time.monotonic() < deadline, "completed result was not recorded"
+            await asyncio.sleep(0.02)
+    finally:
+        await runtime.stop()
+
+    assert contexts[0].cancellation.reason == "deadline_exceeded"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_async_handler_after_local_deadline_is_not_recorded_as_success() -> None:
+    store = FlakyStore(renew_behavior=lambda _n: "raise")
+    runtime = create_durable_stack_with_store(store=store, options=_options())
+    contexts: list[JobContext] = []
+
+    async def handler(payload: object, context: JobContext) -> None:
+        contexts.append(context)
+        await asyncio.sleep(10)
+
+    runtime.register_job("cancelled-after-deadline", handler)
+    await runtime.start()
+    try:
+        run_id = await runtime.enqueue("cancelled-after-deadline", None)
+        await _wait_for(lambda: bool(contexts) and contexts[0].cancellation.is_cancelled, timeout=3)
+        await asyncio.sleep(0.2)
+    finally:
+        await runtime.stop()
+
+    assert contexts[0].cancellation.reason == "deadline_exceeded"
+    stored = await store.get_run(run_id)
+    assert stored is not None and stored.status != "succeeded"
