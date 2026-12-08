@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from durablestack.core.event_sink import InMemoryEventSink
-from durablestack.core.models import DurableStackLeaseLostError, JobContext
+from durablestack.core.models import DurableStackLeaseLostError, JobContext, JobRun
 from durablestack.core.options import DurableStackOptions, RetryOptions, normalize_options
 from durablestack.providers.inmemory import InMemoryDurableJobStore
 from durablestack.runtime.factory import create_durable_stack_with_store
@@ -501,3 +501,137 @@ async def test_same_worker_reclaim_cancels_its_own_older_attempt() -> None:
     assert first.cancellation.is_cancelled
     assert second.fencing_token > first.fencing_token
     assert second.lease_token != first.lease_token
+
+
+@dataclass
+class CompletionRecordingStore(InMemoryDurableJobStore):
+    """In-memory store that records the lease_token passed to every completion write."""
+
+    succeeded_calls: list[tuple[str, str | None, bool]] = field(default_factory=list)
+    failed_calls: list[tuple[str, str | None, bool]] = field(default_factory=list)
+    claimed_tokens: dict[str, str | None] = field(default_factory=dict)
+
+    async def claim_due_runs(
+        self,
+        worker_name: str,
+        batch_size: int,
+        lease_duration: timedelta,
+        now_utc: datetime,
+    ) -> list[JobRun]:
+        claimed = await InMemoryDurableJobStore.claim_due_runs(
+            self, worker_name, batch_size, lease_duration, now_utc
+        )
+        for run in claimed:
+            self.claimed_tokens[run.run_id] = run.lease_token
+        return claimed
+
+    async def mark_succeeded(
+        self,
+        run_id: str,
+        worker_name: str,
+        completed_at_utc: datetime,
+        lease_token: str | None = None,
+    ) -> bool:
+        accepted = await InMemoryDurableJobStore.mark_succeeded(
+            self, run_id, worker_name, completed_at_utc, lease_token=lease_token
+        )
+        self.succeeded_calls.append((run_id, lease_token, accepted))
+        return accepted
+
+    async def mark_failed(
+        self,
+        run_id: str,
+        worker_name: str,
+        error_message: str,
+        completed_at_utc: datetime,
+        should_retry: bool,
+        retry_at_utc: datetime | None,
+        lease_token: str | None = None,
+    ) -> bool:
+        accepted = await InMemoryDurableJobStore.mark_failed(
+            self,
+            run_id,
+            worker_name,
+            error_message,
+            completed_at_utc,
+            should_retry,
+            retry_at_utc,
+            lease_token=lease_token,
+        )
+        self.failed_calls.append((run_id, lease_token, accepted))
+        return accepted
+
+
+@pytest.mark.asyncio
+async def test_completion_writes_send_the_claim_lease_token() -> None:
+    store = CompletionRecordingStore()
+    runtime = create_durable_stack_with_store(store=store, options=_options(max_concurrent_runs=2))
+
+    async def ok_handler(payload: object) -> None:
+        return None
+
+    async def failing_handler(payload: object) -> None:
+        raise RuntimeError("handler failed")
+
+    runtime.register_job("complete-ok", ok_handler)
+    runtime.register_job("complete-fail", failing_handler)
+    await runtime.start()
+    try:
+        ok_id = await runtime.enqueue("complete-ok", None)
+        fail_id = await runtime.enqueue("complete-fail", None)
+        await _wait_for(lambda: bool(store.succeeded_calls) and bool(store.failed_calls))
+    finally:
+        await runtime.stop()
+
+    assert store.claimed_tokens[ok_id]
+    assert store.succeeded_calls == [(ok_id, store.claimed_tokens[ok_id], True)]
+    assert store.claimed_tokens[fail_id]
+    assert store.failed_calls == [(fail_id, store.claimed_tokens[fail_id], True)]
+
+
+@pytest.mark.asyncio
+async def test_stale_attempt_completion_is_rejected_end_to_end() -> None:
+    """An old attempt whose lease was reclaimed must not complete the run, even if it finishes."""
+
+    store = CompletionRecordingStore()
+    runtime = create_durable_stack_with_store(
+        store=store,
+        options=_options(
+            lease_duration=timedelta(seconds=6),
+            retry=RetryOptions(max_attempts=3, delay=timedelta(seconds=0), jitter_enabled=False),
+        ),
+    )
+    started = asyncio.Event()
+    release = asyncio.Event()
+    contexts: list[JobContext] = []
+
+    async def handler(payload: object, context: JobContext) -> None:
+        contexts.append(context)
+        started.set()
+        await release.wait()
+
+    runtime.register_job("stale-complete", handler)
+    await runtime.start()
+    try:
+        run_id = await runtime.enqueue("stale-complete", None)
+        await asyncio.wait_for(started.wait(), 3)
+
+        # Another worker (same worker name) reclaims the run after its lease expires.
+        taken = await store.claim_due_runs(
+            "durablestack-python", 1, timedelta(seconds=60), _now() + timedelta(seconds=60)
+        )
+        assert len(taken) == 1 and taken[0].fencing_token == 2
+        release.set()
+
+        # The old handler finished and tried to complete with its own (old) lease token.
+        await _wait_for(lambda: bool(store.succeeded_calls))
+        assert store.succeeded_calls == [(run_id, contexts[0].lease_token, False)]
+        assert contexts[0].lease_token != taken[0].lease_token
+
+        stored = await store.get_run(run_id)
+        assert stored is not None
+        assert stored.status == "leased"
+        assert stored.lease_token == taken[0].lease_token
+        assert stored.fencing_token == 2
+    finally:
+        await runtime.stop()

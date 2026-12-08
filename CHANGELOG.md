@@ -43,7 +43,7 @@ Lease fencing release. Versioned 2.0.0 for parity with the .NET and Node.js libr
 
 ### Upgrade
 
-1. Upgrade every process that runs jobs against the same database before relying on fencing. The schema change is additive, so older processes keep working, but they do not check tokens.
+1. **Stop all 1.x workers before upgrading. Rolling upgrades are not supported.** A 1.x worker does not issue a new lease token when it claims a run, and its writes check only the worker name, so a 1.x worker running against the same tables alongside 2.x workers can still overwrite a 2.x lease. The schema change itself is additive.
 2. Use `context.fencing_token`, or `context.run_id` plus `context.attempt`, to make external writes idempotent. Store the fencing token with each write and reject a write whose token is lower than one already recorded.
 3. Sync handlers can't be interrupted. Check `context.cancellation.is_cancelled`, or call `context.cancellation.raise_if_cancelled()`, between units of work.
 4. Make sure your logging configuration captures the `durablestack.core.processor` logger at WARNING or above.

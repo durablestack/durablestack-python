@@ -126,6 +126,10 @@ identify the worker. Fencing no longer depends on it.
 
 ### Upgrading
 
+**Stop all 1.x workers before upgrading to 2.0.0. Rolling upgrades are not supported.** A 1.x worker does not
+issue a new lease token when it claims a run, and its writes check only the worker name, so it can overwrite
+a 2.x lease if it runs against the same tables.
+
 The schema bootstrap adds `lease_token` and `fencing_token` columns to the runs table (schema version 2)
 on startup for every provider; existing rows get a fencing token of 0. PostgreSQL 13 or later is
 required for `gen_random_uuid()`. Custom `DurableJobStore` implementations should accept the new
