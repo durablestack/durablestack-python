@@ -224,6 +224,7 @@ class SqliteDurableJobStore:
                                 completed_at_utc = ?,
                                 lease_owner = null,
                                 lease_until_utc = null,
+                                lease_token = null,
                                 error_message = coalesce(error_message, 'Run exceeded max attempts before claim')
                             where id = ?
                             """,

@@ -8,7 +8,12 @@ import pytest
 
 from durablestack.core.models import RecurringRegistration
 from durablestack.core.options import DurableStackOptions
-from durablestack.mysql import MySqlDurableStackOptions, create_durable_stack_mysql
+from durablestack.core.utils import generate_id
+from durablestack.mysql import (
+    MySqlDurableJobStore,
+    MySqlDurableStackOptions,
+    create_durable_stack_mysql,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -136,3 +141,38 @@ async def gather_two(
     import asyncio
 
     return await asyncio.gather(first(), second())
+
+
+@pytest.mark.skipif(_mysql_dsn() is None, reason="Set DURABLESTACK_TEST_MYSQL_DSN to run MySQL tests")
+async def test_mysql_reader_connection_sees_writes_from_another_connection() -> None:
+    """A read-only call must not pin a REPEATABLE READ snapshot on the reader connection."""
+
+    dsn = _mysql_dsn()
+    assert dsn is not None
+    prefix = f"my_snap_{generate_id()[:8]}_"
+    options = MySqlDurableStackOptions(connection_string=dsn, table_prefix=prefix)
+    reader = MySqlDurableJobStore(options)
+    writer = MySqlDurableJobStore(options)
+    await reader.open()
+    await writer.open()
+    try:
+        run_id = (await writer.enqueue("snap-job", None, max_attempts=3)).run_id
+
+        before = await reader.get_run(run_id)
+        assert before is not None and before.status == "pending"
+
+        claimed = await writer.claim_due_runs("worker-w", 1, timedelta(seconds=60), datetime.now(tz=UTC))
+        assert len(claimed) == 1
+        assert await writer.mark_succeeded(
+            run_id, "worker-w", datetime.now(tz=UTC), lease_token=claimed[0].lease_token
+        )
+
+        after = await reader.get_run(run_id)
+        assert after is not None and after.status == "succeeded"
+        recent = await reader.get_recent_runs(10)
+        assert [run.status for run in recent if run.run_id == run_id] == ["succeeded"]
+        by_status = await reader.get_runs_by_status("succeeded", 10)
+        assert run_id in {run.run_id for run in by_status}
+    finally:
+        await reader.close()
+        await writer.close()

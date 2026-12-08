@@ -158,6 +158,8 @@ class MySqlDurableJobStore:
             client_flag=pymysql.constants.CLIENT.FOUND_ROWS,
         )
         self._tables = migrate_mysql(self.connection, self.options.table_prefix)
+        # The migration's trailing statements can leave a read snapshot open on this connection.
+        self._connection.rollback()
 
     async def close(self) -> None:
         if self._connection is not None:
@@ -462,70 +464,100 @@ class MySqlDurableJobStore:
 
     async def get_run(self, run_id: str) -> JobRun | None:
         async with self._lock:
-            with self.connection.cursor() as cursor:
-                cursor.execute(f"select * from {_q(self.tables.runs)} where id = %s", (run_id,))
-                row = cast(dict[str, Any] | None, cursor.fetchone())
-                return _row_to_run(row) if row is not None else None
+            try:
+                with self.connection.cursor() as cursor:
+                    cursor.execute(f"select * from {_q(self.tables.runs)} where id = %s", (run_id,))
+                    row = cast(dict[str, Any] | None, cursor.fetchone())
+                    return _row_to_run(row) if row is not None else None
+            finally:
+                # End the read-only transaction so the next read sees commits made by
+                # other connections (otherwise this connection keeps a REPEATABLE READ snapshot).
+                self.connection.rollback()
 
     async def get_recent_runs(self, take: int) -> list[JobRun]:
         async with self._lock:
-            with self.connection.cursor() as cursor:
-                cursor.execute(
-                    f"select * from {_q(self.tables.runs)} order by scheduled_for_utc desc limit %s",
-                    (max(1, int(take)),),
-                )
-                rows = cast(list[dict[str, Any]], cursor.fetchall())
-                return [_row_to_run(row) for row in rows]
+            try:
+                with self.connection.cursor() as cursor:
+                    cursor.execute(
+                        f"select * from {_q(self.tables.runs)} order by scheduled_for_utc desc limit %s",
+                        (max(1, int(take)),),
+                    )
+                    rows = cast(list[dict[str, Any]], cursor.fetchall())
+                    return [_row_to_run(row) for row in rows]
+            finally:
+                # End the read-only transaction so the next read sees commits made by
+                # other connections (otherwise this connection keeps a REPEATABLE READ snapshot).
+                self.connection.rollback()
 
     async def get_runs_by_status(self, status: str, take: int) -> list[JobRun]:
         async with self._lock:
-            with self.connection.cursor() as cursor:
-                cursor.execute(
-                    f"select * from {_q(self.tables.runs)} where status = %s order by scheduled_for_utc desc limit %s",
-                    (status, max(1, int(take))),
-                )
-                rows = cast(list[dict[str, Any]], cursor.fetchall())
-                return [_row_to_run(row) for row in rows]
+            try:
+                with self.connection.cursor() as cursor:
+                    cursor.execute(
+                        f"select * from {_q(self.tables.runs)} where status = %s order by scheduled_for_utc desc limit %s",
+                        (status, max(1, int(take))),
+                    )
+                    rows = cast(list[dict[str, Any]], cursor.fetchall())
+                    return [_row_to_run(row) for row in rows]
+            finally:
+                # End the read-only transaction so the next read sees commits made by
+                # other connections (otherwise this connection keeps a REPEATABLE READ snapshot).
+                self.connection.rollback()
 
     async def get_runs_by_job_name(self, job_name: str, take: int) -> list[JobRun]:
         async with self._lock:
-            with self.connection.cursor() as cursor:
-                cursor.execute(
-                    f"select * from {_q(self.tables.runs)} where job_name = %s order by scheduled_for_utc desc limit %s",
-                    (job_name, max(1, int(take))),
-                )
-                rows = cast(list[dict[str, Any]], cursor.fetchall())
-                return [_row_to_run(row) for row in rows]
+            try:
+                with self.connection.cursor() as cursor:
+                    cursor.execute(
+                        f"select * from {_q(self.tables.runs)} where job_name = %s order by scheduled_for_utc desc limit %s",
+                        (job_name, max(1, int(take))),
+                    )
+                    rows = cast(list[dict[str, Any]], cursor.fetchall())
+                    return [_row_to_run(row) for row in rows]
+            finally:
+                # End the read-only transaction so the next read sees commits made by
+                # other connections (otherwise this connection keeps a REPEATABLE READ snapshot).
+                self.connection.rollback()
 
     async def get_enqueued_runs(self, take: int) -> list[JobRun]:
         async with self._lock:
-            with self.connection.cursor() as cursor:
-                cursor.execute(
-                    f"""
-                    select * from {_q(self.tables.runs)}
-                    where status = %s and schedule_slot_utc is null
-                    order by scheduled_for_utc desc
-                    limit %s
-                    """,
-                    (RUN_STATUS_PENDING, max(1, int(take))),
-                )
-                rows = cast(list[dict[str, Any]], cursor.fetchall())
-                return [_row_to_run(row) for row in rows]
+            try:
+                with self.connection.cursor() as cursor:
+                    cursor.execute(
+                        f"""
+                        select * from {_q(self.tables.runs)}
+                        where status = %s and schedule_slot_utc is null
+                        order by scheduled_for_utc desc
+                        limit %s
+                        """,
+                        (RUN_STATUS_PENDING, max(1, int(take))),
+                    )
+                    rows = cast(list[dict[str, Any]], cursor.fetchall())
+                    return [_row_to_run(row) for row in rows]
+            finally:
+                # End the read-only transaction so the next read sees commits made by
+                # other connections (otherwise this connection keeps a REPEATABLE READ snapshot).
+                self.connection.rollback()
 
     async def get_due_recurring_jobs(self, now_utc: datetime, batch_size: int) -> list[RecurringJobState]:
         async with self._lock:
-            with self.connection.cursor() as cursor:
-                cursor.execute(
-                    f"""
-                    select * from {_q(self.tables.jobs)}
-                    where enabled = 1 and next_run_at_utc <= %s
-                    order by next_run_at_utc asc
-                    limit %s
-                    """,
-                    (_to_db_datetime(now_utc), max(1, int(batch_size))),
-                )
-                rows = cast(list[dict[str, Any]], cursor.fetchall())
-                return [_row_to_recurring(row) for row in rows]
+            try:
+                with self.connection.cursor() as cursor:
+                    cursor.execute(
+                        f"""
+                        select * from {_q(self.tables.jobs)}
+                        where enabled = 1 and next_run_at_utc <= %s
+                        order by next_run_at_utc asc
+                        limit %s
+                        """,
+                        (_to_db_datetime(now_utc), max(1, int(batch_size))),
+                    )
+                    rows = cast(list[dict[str, Any]], cursor.fetchall())
+                    return [_row_to_recurring(row) for row in rows]
+            finally:
+                # End the read-only transaction so the next read sees commits made by
+                # other connections (otherwise this connection keeps a REPEATABLE READ snapshot).
+                self.connection.rollback()
 
     async def upsert_recurring_job(
         self,
@@ -658,15 +690,20 @@ class MySqlDurableJobStore:
 
     async def get_recurring_jobs(self, include_disabled: bool) -> list[RecurringJobState]:
         async with self._lock:
-            with self.connection.cursor() as cursor:
-                if include_disabled:
-                    cursor.execute(f"select * from {_q(self.tables.jobs)} order by job_name asc")
-                else:
-                    cursor.execute(
-                        f"select * from {_q(self.tables.jobs)} where enabled = 1 order by job_name asc"
-                    )
-                rows = cast(list[dict[str, Any]], cursor.fetchall())
-                return [_row_to_recurring(row) for row in rows]
+            try:
+                with self.connection.cursor() as cursor:
+                    if include_disabled:
+                        cursor.execute(f"select * from {_q(self.tables.jobs)} order by job_name asc")
+                    else:
+                        cursor.execute(
+                            f"select * from {_q(self.tables.jobs)} where enabled = 1 order by job_name asc"
+                        )
+                    rows = cast(list[dict[str, Any]], cursor.fetchall())
+                    return [_row_to_recurring(row) for row in rows]
+            finally:
+                # End the read-only transaction so the next read sees commits made by
+                # other connections (otherwise this connection keeps a REPEATABLE READ snapshot).
+                self.connection.rollback()
 
     async def set_recurring_job_enabled(
         self,
@@ -970,20 +1007,25 @@ class MySqlDurableJobStore:
 
     async def get_runtime_command_receipts(self, take: int) -> list[RuntimeCommandReceipt]:
         async with self._lock:
-            with self.connection.cursor() as cursor:
-                cursor.execute(
-                    f"""
-                    select *
-                    from {_q(self.tables.runtime_command_receipts)}
-                    where uploaded_at_utc is null
-                      and status in ('acknowledged', 'succeeded', 'failed')
-                    order by recorded_at_utc asc
-                    limit %s
-                    """,
-                    (max(1, int(take)),),
-                )
-                rows = cast(list[dict[str, Any]], cursor.fetchall())
-                return [_row_to_receipt(row) for row in rows]
+            try:
+                with self.connection.cursor() as cursor:
+                    cursor.execute(
+                        f"""
+                        select *
+                        from {_q(self.tables.runtime_command_receipts)}
+                        where uploaded_at_utc is null
+                          and status in ('acknowledged', 'succeeded', 'failed')
+                        order by recorded_at_utc asc
+                        limit %s
+                        """,
+                        (max(1, int(take)),),
+                    )
+                    rows = cast(list[dict[str, Any]], cursor.fetchall())
+                    return [_row_to_receipt(row) for row in rows]
+            finally:
+                # End the read-only transaction so the next read sees commits made by
+                # other connections (otherwise this connection keeps a REPEATABLE READ snapshot).
+                self.connection.rollback()
 
     async def mark_runtime_command_receipt_uploaded(
         self,
