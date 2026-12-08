@@ -112,6 +112,17 @@ async def _assert_reclaim_fences_old_attempt(store: Any) -> None:
         is False
     )
 
+    # Terminal failure (should_retry False) is guarded by the token too.
+    assert (
+        await store.mark_failed(
+            run_id, "same-worker", "boom", later, False, None, lease_token=first.lease_token
+        )
+        is False
+    )
+    still_leased = await store.get_run(run_id)
+    assert still_leased is not None and still_leased.status == "leased"
+    assert still_leased.lease_token == second.lease_token
+
     # The current attempt's token is accepted.
     assert await store.extend_lease(run_id, "same-worker", timedelta(seconds=30), later, lease_token=second.lease_token) is True
     assert await store.mark_succeeded(run_id, "same-worker", later, lease_token=second.lease_token) is True

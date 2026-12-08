@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import os
+import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -291,5 +292,73 @@ async def test_provider_contract_retention_prunes_only_terminal_runs(provider: s
         assert pending_run.status == "pending"
         assert leased_run is not None
         assert leased_run.status == "leased"
+    finally:
+        await handle.closer()
+
+
+async def _expire_lease_directly(provider: str, handle: _StoreHandle, run_id: str) -> None:
+    """Force the stored lease of ``run_id`` to be expired, without waiting."""
+
+    past = datetime.now(tz=UTC) - timedelta(minutes=5)
+    store = handle.store
+    if provider == "inmemory":
+        store._runs[run_id] = replace(store._runs[run_id], lease_expires_at_utc=past)
+    elif provider == "sqlite":
+        store.connection.execute(
+            f'update "{store.tables.runs}" set lease_until_utc = ? where id = ?',
+            (past.isoformat(timespec="microseconds"), run_id),
+        )
+        store.connection.commit()
+    elif provider == "postgres":
+        await store.pool.execute(
+            f'update "{store.tables.runs}" set lease_until_utc = $1 where id = $2::uuid',
+            past,
+            uuid.UUID(run_id),
+        )
+    elif provider == "mysql":
+        with store.connection.cursor() as cursor:
+            cursor.execute(
+                f"update `{store.tables.runs}` set lease_until_utc = %s where id = %s",
+                (past.replace(tzinfo=None), run_id),
+            )
+        store.connection.commit()
+    elif provider == "sqlserver":
+        cursor = store.connection.cursor()
+        try:
+            cursor.execute(
+                f"update [{store.tables.runs}] set lease_until_utc = ? where id = ?",
+                (past.replace(tzinfo=None), run_id),
+            )
+            store.connection.commit()
+        finally:
+            cursor.close()
+    else:
+        raise AssertionError(provider)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["inmemory", "sqlite", "postgres", "mysql", "sqlserver"])
+async def test_provider_contract_out_of_attempts_claim_clears_lease_token(
+    provider: str,
+    tmp_path: Path,
+) -> None:
+    handle = await _create_store(provider, tmp_path)
+    store = handle.store
+    try:
+        now = datetime.now(tz=UTC)
+        run_id = (await store.schedule("exhausted-job", None, now, max_attempts=1)).run_id
+        claimed = await store.claim_due_runs("worker-a", 1, timedelta(seconds=30), now)
+        assert len(claimed) == 1 and claimed[0].lease_token
+
+        # The lease expires and the run has used its only attempt: the claim fails it.
+        await _expire_lease_directly(provider, handle, run_id)
+        again = await store.claim_due_runs("worker-b", 1, timedelta(seconds=30), datetime.now(tz=UTC))
+        assert again == []
+
+        stored = await store.get_run(run_id)
+        assert stored is not None
+        assert stored.status == "failed"
+        assert stored.leased_by is None
+        assert stored.lease_token is None
     finally:
         await handle.closer()

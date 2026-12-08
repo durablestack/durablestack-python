@@ -105,7 +105,11 @@ When an attempt loses its lease it is stopped:
   `context.cancellation.raise_if_cancelled()` (raises `DurableStackLeaseLostError`), or wait on
   `context.cancellation.wait(timeout)` between units of work.
 - Three-argument handlers `(payload, context, stop_event)` also see `stop_event` set on lease loss.
-- The result of an attempt that lost its lease is discarded and logged.
+- The result of an attempt that lost its lease is discarded and logged, with one exception: after a
+  local deadline (`deadline_exceeded`), a handler that returns normally is recorded as succeeded if no
+  other attempt has claimed the run. The completion write is guarded by the lease token. A handler that
+  sees the cancellation signal and simply returns, instead of raising, counts as returning normally.
+  Handlers that stop early should call `context.cancellation.raise_if_cancelled()`.
 
 Renewal settings on `DurableStackOptions` (validated at startup):
 

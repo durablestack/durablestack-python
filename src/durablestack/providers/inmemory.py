@@ -127,6 +127,7 @@ class InMemoryDurableJobStore:
                     status=RUN_STATUS_FAILED,
                     leased_by=None,
                     lease_expires_at_utc=None,
+                    lease_token=None,
                     completed_at_utc=now,
                 )
                 continue

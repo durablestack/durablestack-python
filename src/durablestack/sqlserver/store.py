@@ -234,7 +234,8 @@ class SqlServerDurableJobStore:
                                 completed_at_utc = ?,
                                 error_message = coalesce(error_message, ?),
                                 lease_owner = null,
-                                lease_until_utc = null
+                                lease_until_utc = null,
+                                lease_token = null
                             where id = ?
                             """,
                             (attempt, RUN_STATUS_FAILED, now, "Run exceeded max attempts before claim", run_id),

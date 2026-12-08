@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- MySQL: read-only store methods (`get_run`, `get_recent_runs`, `get_runs_by_status`, `get_runs_by_job_name`, `get_enqueued_runs`, `get_due_recurring_jobs`, `get_recurring_jobs`, `get_runtime_command_receipts`) left the connection's transaction open. With autocommit off, the connection kept a REPEATABLE READ snapshot, so a reader such as a web process could keep seeing an old status after a worker committed a change. These methods now roll back after reading, which ends the snapshot.
+- SQL Server, SQLite and in-memory: the claim path that fails a run which is out of attempts now clears `lease_token`, matching PostgreSQL and MySQL.
+- Docs: the README now says that, after a local deadline, a handler that returns normally is recorded as succeeded.
 - MySQL: every store operation failed with `TypeError: 'DictCursor' object does not support the asynchronous context manager protocol`, because pymysql cursors were used in `async with`. Each operation now takes the store lock with `async with self._lock:` and opens the cursor with a plain `with` block.
 - MySQL: a guarded write that set the same values as the stored row (for example a lease renewal with the same expiry) reported 0 affected rows, so a renewal by the current lease holder looked like a lost lease. The MySQL connection now uses `CLIENT.FOUND_ROWS`, so affected-row counts report matched rows.
 - MySQL: the claim path that fails a run which is out of attempts now clears `lease_token`, matching PostgreSQL.
