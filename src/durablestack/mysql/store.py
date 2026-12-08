@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from typing import Any, cast
@@ -75,6 +75,8 @@ def _row_to_run(row: dict[str, Any]) -> JobRun:
         completed_at_utc=_from_db_datetime(row["completed_at_utc"]) if row["completed_at_utc"] else None,
         last_error=cast(str | None, row["error_message"]),
         schedule_slot_utc=_from_db_datetime(row["schedule_slot_utc"]) if row["schedule_slot_utc"] else None,
+        lease_token=cast(str | None, row["lease_token"]) if "lease_token" in row else None,
+        fencing_token=int(row["fencing_token"] or 0) if "fencing_token" in row else 0,
     )
 
 
@@ -226,7 +228,7 @@ class MySqlDurableJobStore:
                 cursor.execute("start transaction")
                 cursor.execute(
                     f"""
-                    select id, attempt, max_attempts
+                    select id, attempt, max_attempts, status
                     from {_q(self.tables.runs)}
                     where
                       (status = %s and scheduled_for_utc <= %s)
@@ -265,6 +267,7 @@ class MySqlDurableJobStore:
                         )
                         continue
 
+                    new_lease_token = generate_id()
                     cursor.execute(
                         f"""
                         update {_q(self.tables.runs)}
@@ -273,10 +276,12 @@ class MySqlDurableJobStore:
                             started_at_utc = coalesce(started_at_utc, %s),
                             completed_at_utc = null,
                             lease_owner = %s,
-                            lease_until_utc = %s
+                            lease_until_utc = %s,
+                            lease_token = %s,
+                            fencing_token = fencing_token + 1
                         where id = %s
                         """,
-                        (attempt, RUN_STATUS_LEASED, now, worker_name, lease_until, run_id),
+                        (attempt, RUN_STATUS_LEASED, now, worker_name, lease_until, new_lease_token, run_id),
                     )
                     cursor.execute(
                         f"select * from {_q(self.tables.runs)} where id = %s",
@@ -284,7 +289,9 @@ class MySqlDurableJobStore:
                     )
                     mapped = cast(dict[str, Any] | None, cursor.fetchone())
                     if mapped is not None:
-                        claimed.append(_row_to_run(mapped))
+                        claimed.append(
+                            replace(_row_to_run(mapped), reclaimed=cast(str, row["status"]) == RUN_STATUS_LEASED)
+                        )
                 self.connection.commit()
             except Exception:
                 self.connection.rollback()
@@ -297,6 +304,7 @@ class MySqlDurableJobStore:
         worker_name: str,
         lease_duration: timedelta,
         now_utc: datetime,
+        lease_token: str | None = None,
     ) -> bool:
         async with self._lock, self.connection.cursor() as cursor:
             cursor.execute(
@@ -306,18 +314,27 @@ class MySqlDurableJobStore:
                 where id = %s
                   and status = %s
                   and lease_owner = %s
+                  and (%s is null or lease_token = %s)
                 """,
                 (
                     _to_db_datetime(ensure_utc(now_utc) + lease_duration),
                     run_id,
                     RUN_STATUS_LEASED,
                     worker_name,
+                    lease_token,
+                    lease_token,
                 ),
             )
             self.connection.commit()
             return _rowcount_is_one(cursor.rowcount)
 
-    async def mark_succeeded(self, run_id: str, worker_name: str, completed_at_utc: datetime) -> bool:
+    async def mark_succeeded(
+        self,
+        run_id: str,
+        worker_name: str,
+        completed_at_utc: datetime,
+        lease_token: str | None = None,
+    ) -> bool:
         async with self._lock, self.connection.cursor() as cursor:
             cursor.execute(
                 f"""
@@ -325,9 +342,11 @@ class MySqlDurableJobStore:
                 set status = %s,
                     completed_at_utc = %s,
                     lease_owner = null,
+                    lease_token = null,
                     lease_until_utc = null,
                     error_message = null
                 where id = %s and status = %s and lease_owner = %s
+                  and (%s is null or lease_token = %s)
                 """,
                 (
                     RUN_STATUS_SUCCEEDED,
@@ -335,6 +354,8 @@ class MySqlDurableJobStore:
                     run_id,
                     RUN_STATUS_LEASED,
                     worker_name,
+                    lease_token,
+                    lease_token,
                 ),
             )
             self.connection.commit()
@@ -348,6 +369,7 @@ class MySqlDurableJobStore:
         completed_at_utc: datetime,
         should_retry: bool,
         retry_at_utc: datetime | None,
+        lease_token: str | None = None,
     ) -> bool:
         async with self._lock, self.connection.cursor() as cursor:
             if should_retry and retry_at_utc is not None:
@@ -357,10 +379,12 @@ class MySqlDurableJobStore:
                     set status = %s,
                         scheduled_for_utc = %s,
                         lease_owner = null,
+                        lease_token = null,
                         lease_until_utc = null,
                         completed_at_utc = null,
                         error_message = %s
                     where id = %s and status = %s and lease_owner = %s
+                      and (%s is null or lease_token = %s)
                     """,
                     (
                         RUN_STATUS_PENDING,
@@ -369,6 +393,8 @@ class MySqlDurableJobStore:
                         run_id,
                         RUN_STATUS_LEASED,
                         worker_name,
+                        lease_token,
+                        lease_token,
                     ),
                 )
                 self.connection.commit()
@@ -380,9 +406,11 @@ class MySqlDurableJobStore:
                 set status = %s,
                     completed_at_utc = %s,
                     lease_owner = null,
+                    lease_token = null,
                     lease_until_utc = null,
                     error_message = %s
                 where id = %s and status = %s and lease_owner = %s
+                  and (%s is null or lease_token = %s)
                 """,
                 (
                     RUN_STATUS_FAILED,
@@ -391,6 +419,8 @@ class MySqlDurableJobStore:
                     run_id,
                     RUN_STATUS_LEASED,
                     worker_name,
+                    lease_token,
+                    lease_token,
                 ),
             )
             self.connection.commit()

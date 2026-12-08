@@ -83,6 +83,9 @@ def _row_to_run(row: asyncpg.Record) -> JobRun:
         completed_at_utc=_to_utc_or_none(row["completed_at_utc"]),
         last_error=row["error_message"],
         schedule_slot_utc=_to_utc_or_none(row["schedule_slot_utc"]),
+        lease_token=row.get("lease_token"),
+        fencing_token=int(row.get("fencing_token") or 0),
+        reclaimed=bool(row.get("reclaimed") or False),
     )
 
 
@@ -186,7 +189,7 @@ class PostgresDurableJobStore:
         rows = await pool.fetch(
             f"""
             with candidates as (
-              select id
+              select id, status as previous_status
               from {_q(tables.runs)}
               where
                 (status = 'pending' and scheduled_for_utc <= $3::timestamptz)
@@ -205,10 +208,12 @@ class PostgresDurableJobStore:
                 completed_at_utc = case when (r.attempt + 1) > r.max_attempts then $3::timestamptz else r.completed_at_utc end,
                 error_message = case when (r.attempt + 1) > r.max_attempts then coalesce(r.error_message, 'Run exceeded max attempts before claim') else r.error_message end,
                 lease_owner = case when (r.attempt + 1) > r.max_attempts then null else $2 end,
-                lease_until_utc = case when (r.attempt + 1) > r.max_attempts then null else $3::timestamptz + $4::interval end
+                lease_until_utc = case when (r.attempt + 1) > r.max_attempts then null else $3::timestamptz + $4::interval end,
+                lease_token = case when (r.attempt + 1) > r.max_attempts then null else gen_random_uuid()::text end,
+                fencing_token = r.fencing_token + 1
               from candidates c
               where r.id = c.id
-              returning r.*
+              returning r.*, (c.previous_status = 'leased') as reclaimed
             )
             select * from updated where status = 'leased' order by scheduled_for_utc asc;
             """,
@@ -225,6 +230,7 @@ class PostgresDurableJobStore:
         worker_name: str,
         lease_duration: timedelta,
         now_utc: datetime,
+        lease_token: str | None = None,
     ) -> bool:
         pool = self.pool
         tables = self.tables
@@ -234,28 +240,38 @@ class PostgresDurableJobStore:
             set lease_until_utc = $3::timestamptz + $4::interval
             where id = $1::uuid
               and status = 'leased'
-              and lease_owner = $2;
+              and lease_owner = $2
+              and ($5::text is null or lease_token = $5::text);
             """,
             uuid.UUID(run_id),
             worker_name,
             ensure_utc(now_utc),
             _positive_lease_interval(lease_duration),
+            lease_token,
         )
         return _is_row_count_one(result)
 
-    async def mark_succeeded(self, run_id: str, worker_name: str, completed_at_utc: datetime) -> bool:
+    async def mark_succeeded(
+        self,
+        run_id: str,
+        worker_name: str,
+        completed_at_utc: datetime,
+        lease_token: str | None = None,
+    ) -> bool:
         pool = self.pool
         tables = self.tables
         result = await pool.execute(
             f"""
             update {_q(tables.runs)}
             set status = 'succeeded', completed_at_utc = $3::timestamptz,
-                lease_owner = null, lease_until_utc = null, error_message = null
-            where id = $1::uuid and status = 'leased' and lease_owner = $2;
+                lease_owner = null, lease_until_utc = null, lease_token = null, error_message = null
+            where id = $1::uuid and status = 'leased' and lease_owner = $2
+              and ($4::text is null or lease_token = $4::text);
             """,
             uuid.UUID(run_id),
             worker_name,
             ensure_utc(completed_at_utc),
+            lease_token,
         )
         return _is_row_count_one(result)
 
@@ -267,6 +283,7 @@ class PostgresDurableJobStore:
         completed_at_utc: datetime,
         should_retry: bool,
         retry_at_utc: datetime | None,
+        lease_token: str | None = None,
     ) -> bool:
         pool = self.pool
         tables = self.tables
@@ -275,13 +292,15 @@ class PostgresDurableJobStore:
                 f"""
                 update {_q(tables.runs)}
                 set status = 'pending', scheduled_for_utc = $3::timestamptz,
-                    lease_owner = null, lease_until_utc = null, error_message = $4
-                where id = $1::uuid and status = 'leased' and lease_owner = $2;
+                    lease_owner = null, lease_until_utc = null, lease_token = null, error_message = $4
+                where id = $1::uuid and status = 'leased' and lease_owner = $2
+                  and ($5::text is null or lease_token = $5::text);
                 """,
                 uuid.UUID(run_id),
                 worker_name,
                 ensure_utc(retry_at_utc),
                 error_message,
+                lease_token,
             )
             return _is_row_count_one(result)
 
@@ -289,13 +308,15 @@ class PostgresDurableJobStore:
             f"""
             update {_q(tables.runs)}
             set status = 'failed', completed_at_utc = $3::timestamptz,
-                lease_owner = null, lease_until_utc = null, error_message = $4
-            where id = $1::uuid and status = 'leased' and lease_owner = $2;
+                lease_owner = null, lease_until_utc = null, lease_token = null, error_message = $4
+            where id = $1::uuid and status = 'leased' and lease_owner = $2
+              and ($5::text is null or lease_token = $5::text);
             """,
             uuid.UUID(run_id),
             worker_name,
             ensure_utc(completed_at_utc),
             error_message,
+            lease_token,
         )
         return _is_row_count_one(result)
 
@@ -306,7 +327,7 @@ class PostgresDurableJobStore:
             f"""
             update {_q(tables.runs)}
             set status = 'failed', completed_at_utc = $2::timestamptz,
-                error_message = $3, lease_owner = null, lease_until_utc = null
+                error_message = $3, lease_owner = null, lease_until_utc = null, lease_token = null
             where id = $1::uuid and status in ('pending', 'leased');
             """,
             uuid.UUID(run_id),

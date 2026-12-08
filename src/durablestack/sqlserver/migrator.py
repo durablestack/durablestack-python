@@ -6,7 +6,9 @@ from typing import Any
 
 from .table_names import SqlServerTableNames, resolve_sqlserver_table_names
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+_BASE_SCHEMA_VERSION = 1
+_LEASE_FENCING_SCHEMA_VERSION = 2
 
 
 def _q(name: str) -> str:
@@ -23,7 +25,7 @@ def migrate_sqlserver(connection: Any, table_prefix: str | None) -> SqlServerTab
 def verify_sqlserver_schema(connection: Any, tables: SqlServerTableNames) -> None:
     probes = [
         f"select top 1 job_name, cron_expression, time_zone, next_run_at_utc from {_q(tables.jobs)}",
-        f"select top 1 id, job_name, status, scheduled_for_utc, attempt, max_attempts from {_q(tables.runs)}",
+        f"select top 1 id, job_name, status, scheduled_for_utc, attempt, max_attempts, lease_token, fencing_token from {_q(tables.runs)}",
         f"select top 1 version, applied_at_utc from {_q(tables.migrations)}",
         f"select top 1 command_id, status, recorded_at_utc from {_q(tables.runtime_command_receipts)}",
     ]
@@ -75,9 +77,10 @@ def _apply_sqlserver_migrations(
 
         cursor.execute(
             f"select version from {_q(tables.migrations)} where version = ?",
-            (SCHEMA_VERSION,),
+            (_BASE_SCHEMA_VERSION,),
         )
         if cursor.fetchone() is not None:
+            _apply_sqlserver_lease_fencing(cursor, tables)
             connection.commit()
             return
 
@@ -195,11 +198,41 @@ def _apply_sqlserver_migrations(
               insert (version, applied_at_utc)
               values (source.version, sysutcdatetime());
             """,
-            (SCHEMA_VERSION,),
+            (_BASE_SCHEMA_VERSION,),
         )
+        _apply_sqlserver_lease_fencing(cursor, tables)
         connection.commit()
     except Exception:
         connection.rollback()
         raise
     finally:
         cursor.close()
+
+
+def _apply_sqlserver_lease_fencing(cursor: Any, tables: SqlServerTableNames) -> None:
+    """Schema v2: per-claim lease token and monotonically increasing fencing token. Idempotent."""
+
+    cursor.execute(
+        f"""
+        if col_length('{tables.runs}', 'lease_token') is null
+            alter table {_q(tables.runs)} add lease_token nvarchar(64) null;
+        """
+    )
+    cursor.execute(
+        f"""
+        if col_length('{tables.runs}', 'fencing_token') is null
+            alter table {_q(tables.runs)} add fencing_token bigint not null
+                constraint {_q(f'df_{tables.runs}_fencing_token')} default 0;
+        """
+    )
+    cursor.execute(
+        f"""
+        merge {_q(tables.migrations)} as target
+        using (select cast(? as int) as version) as source
+        on target.version = source.version
+        when not matched then
+          insert (version, applied_at_utc)
+          values (source.version, sysutcdatetime());
+        """,
+        (_LEASE_FENCING_SCHEMA_VERSION,),
+    )

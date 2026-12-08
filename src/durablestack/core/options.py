@@ -61,6 +61,15 @@ class DurableStackOptions:
     poll_jitter_enabled: bool = True
     poll_jitter_ratio: float = 0.2
     lease_duration: timedelta = timedelta(seconds=30)
+    lease_renewal_interval: timedelta | None = None
+    """How often a running attempt renews its lease. Defaults to ``lease_duration / 3``."""
+    lease_renewal_timeout: timedelta | None = None
+    """Timeout for one renewal call. Defaults to ``lease_renewal_interval / 2``."""
+    lease_safety_margin: timedelta | None = None
+    """The attempt is cancelled locally when no renewal has been confirmed by
+    ``last confirmed renewal + lease_duration - lease_safety_margin`` (monotonic clock),
+    before another worker could reclaim the run. Defaults to
+    ``max(lease_renewal_interval, lease_duration / 4)``."""
     max_concurrent_runs: int = 4
     claim_batch_size: int = 8
     shutdown_drain_timeout: timedelta = timedelta(seconds=30)
@@ -91,6 +100,7 @@ def normalize_options(options: DurableStackOptions | None) -> DurableStackOption
         raise ValueError("poll_jitter_ratio cannot be negative")
     if value.lease_duration <= timedelta(0):
         raise ValueError("lease_duration must be greater than 0")
+    value = _resolve_lease_renewal(value)
     if value.shutdown_drain_timeout < timedelta(0):
         raise ValueError("shutdown_drain_timeout cannot be negative")
     if value.retention_max_age <= timedelta(0):
@@ -129,3 +139,33 @@ def normalize_options(options: DurableStackOptions | None) -> DurableStackOption
         raise ValueError("recurring.catch_up_policy must be 'skip_missed' or 'catch_up'")
 
     return replace(value)
+
+
+def _resolve_lease_renewal(value: DurableStackOptions) -> DurableStackOptions:
+    lease = value.lease_duration
+    interval = value.lease_renewal_interval if value.lease_renewal_interval is not None else lease / 3
+    timeout = value.lease_renewal_timeout if value.lease_renewal_timeout is not None else interval / 2
+    margin = value.lease_safety_margin if value.lease_safety_margin is not None else max(interval, lease / 4)
+
+    if interval <= timedelta(0):
+        raise ValueError("lease_renewal_interval must be greater than 0")
+    if interval >= lease:
+        raise ValueError("lease_renewal_interval must be less than lease_duration")
+    if timeout <= timedelta(0):
+        raise ValueError("lease_renewal_timeout must be greater than 0")
+    if timeout > interval:
+        raise ValueError("lease_renewal_timeout must not exceed lease_renewal_interval")
+    if margin <= timedelta(0):
+        raise ValueError("lease_safety_margin must be greater than 0")
+    if interval + timeout + margin > lease:
+        raise ValueError(
+            "lease_renewal_interval + lease_renewal_timeout + lease_safety_margin must not exceed "
+            "lease_duration, so a renewal can be retried before the local lease deadline"
+        )
+
+    return replace(
+        value,
+        lease_renewal_interval=interval,
+        lease_renewal_timeout=timeout,
+        lease_safety_margin=margin,
+    )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -66,6 +66,8 @@ def _row_to_run(row: sqlite3.Row) -> JobRun:
         completed_at_utc=_text_to_dt(row["completed_at_utc"]) if row["completed_at_utc"] else None,
         last_error=cast(str | None, row["error_message"]),
         schedule_slot_utc=_text_to_dt(row["schedule_slot_utc"]) if row["schedule_slot_utc"] else None,
+        lease_token=cast(str | None, row["lease_token"]),
+        fencing_token=int(row["fencing_token"] or 0),
     )
 
 
@@ -191,7 +193,7 @@ class SqliteDurableJobStore:
             try:
                 rows = self.connection.execute(
                     f"""
-                    select id, attempt, max_attempts, started_at_utc
+                    select id, attempt, max_attempts, started_at_utc, status
                     from {_q(self.tables.runs)}
                     where
                       (status = ? and scheduled_for_utc <= ?)
@@ -229,6 +231,7 @@ class SqliteDurableJobStore:
                         )
                         continue
 
+                    new_lease_token = generate_id()
                     self.connection.execute(
                         f"""
                         update {_q(self.tables.runs)}
@@ -236,6 +239,8 @@ class SqliteDurableJobStore:
                             attempt = ?,
                             lease_owner = ?,
                             lease_until_utc = ?,
+                            lease_token = ?,
+                            fencing_token = fencing_token + 1,
                             started_at_utc = coalesce(started_at_utc, ?),
                             completed_at_utc = null
                         where id = ?
@@ -245,6 +250,7 @@ class SqliteDurableJobStore:
                             attempt,
                             worker_name,
                             lease_until_text,
+                            new_lease_token,
                             started_at or now_text,
                             run_id,
                         ),
@@ -254,7 +260,9 @@ class SqliteDurableJobStore:
                         (run_id,),
                     ).fetchone()
                     if mapped is not None:
-                        claimed.append(_row_to_run(mapped))
+                        claimed.append(
+                            replace(_row_to_run(mapped), reclaimed=cast(str, row["status"]) == RUN_STATUS_LEASED)
+                        )
                 self.connection.commit()
             except Exception:
                 self.connection.rollback()
@@ -267,6 +275,7 @@ class SqliteDurableJobStore:
         worker_name: str,
         lease_duration: timedelta,
         now_utc: datetime,
+        lease_token: str | None = None,
     ) -> bool:
         async with self._lock:
             cursor = self.connection.execute(
@@ -276,12 +285,19 @@ class SqliteDurableJobStore:
                 where id = ?
                   and status = ?
                   and lease_owner = ?
+                  and (? is null or lease_token = ?)
                 """,
-                (_dt_to_text(ensure_utc(now_utc) + lease_duration), run_id, RUN_STATUS_LEASED, worker_name),
+                (_dt_to_text(ensure_utc(now_utc) + lease_duration), run_id, RUN_STATUS_LEASED, worker_name, lease_token, lease_token),
             )
             return cursor.rowcount == 1
 
-    async def mark_succeeded(self, run_id: str, worker_name: str, completed_at_utc: datetime) -> bool:
+    async def mark_succeeded(
+        self,
+        run_id: str,
+        worker_name: str,
+        completed_at_utc: datetime,
+        lease_token: str | None = None,
+    ) -> bool:
         async with self._lock:
             cursor = self.connection.execute(
                 f"""
@@ -289,9 +305,11 @@ class SqliteDurableJobStore:
                 set status = ?,
                     completed_at_utc = ?,
                     lease_owner = null,
+                    lease_token = null,
                     lease_until_utc = null,
                     error_message = null
                 where id = ? and status = ? and lease_owner = ?
+                  and (? is null or lease_token = ?)
                 """,
                 (
                     RUN_STATUS_SUCCEEDED,
@@ -299,6 +317,8 @@ class SqliteDurableJobStore:
                     run_id,
                     RUN_STATUS_LEASED,
                     worker_name,
+                    lease_token,
+                    lease_token,
                 ),
             )
             return cursor.rowcount == 1
@@ -311,6 +331,7 @@ class SqliteDurableJobStore:
         completed_at_utc: datetime,
         should_retry: bool,
         retry_at_utc: datetime | None,
+        lease_token: str | None = None,
     ) -> bool:
         async with self._lock:
             if should_retry and retry_at_utc is not None:
@@ -320,10 +341,12 @@ class SqliteDurableJobStore:
                     set status = ?,
                         scheduled_for_utc = ?,
                         lease_owner = null,
+                        lease_token = null,
                         lease_until_utc = null,
                         completed_at_utc = null,
                         error_message = ?
                     where id = ? and status = ? and lease_owner = ?
+                      and (? is null or lease_token = ?)
                     """,
                     (
                         RUN_STATUS_PENDING,
@@ -332,6 +355,8 @@ class SqliteDurableJobStore:
                         run_id,
                         RUN_STATUS_LEASED,
                         worker_name,
+                        lease_token,
+                        lease_token,
                     ),
                 )
                 return cursor_retry.rowcount == 1
@@ -342,9 +367,11 @@ class SqliteDurableJobStore:
                 set status = ?,
                     completed_at_utc = ?,
                     lease_owner = null,
+                    lease_token = null,
                     lease_until_utc = null,
                     error_message = ?
                 where id = ? and status = ? and lease_owner = ?
+                  and (? is null or lease_token = ?)
                 """,
                 (
                     RUN_STATUS_FAILED,
@@ -353,6 +380,8 @@ class SqliteDurableJobStore:
                     run_id,
                     RUN_STATUS_LEASED,
                     worker_name,
+                    lease_token,
+                    lease_token,
                 ),
             )
             return cursor.rowcount == 1

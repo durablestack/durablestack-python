@@ -137,3 +137,59 @@ async def gather_two(
     import asyncio
 
     return await asyncio.gather(first(), second())
+
+
+@pytest.mark.skipif(_postgres_dsn() is None, reason="Set DURABLESTACK_TEST_POSTGRES_DSN to run Postgres tests")
+async def test_postgres_reclaim_issues_new_token_and_rejects_old_token() -> None:
+    import uuid
+
+    from test_lease_fencing import _assert_reclaim_fences_old_attempt
+
+    dsn = _postgres_dsn()
+    assert dsn is not None
+    prefix = f"py_fence_{uuid.uuid4().hex[:8]}_"
+    handle = await create_durable_stack_postgres(
+        PostgresDurableStackOptions(connection_string=dsn, table_prefix=prefix),
+    )
+    try:
+        await _assert_reclaim_fences_old_attempt(handle.store)
+    finally:
+        await handle.close_store()
+
+
+@pytest.mark.skipif(_postgres_dsn() is None, reason="Set DURABLESTACK_TEST_POSTGRES_DSN to run Postgres tests")
+async def test_postgres_upgrade_from_v1_schema_adds_fencing_columns() -> None:
+    import uuid
+
+    import asyncpg
+
+    dsn = _postgres_dsn()
+    assert dsn is not None
+    prefix = f"py_up_{uuid.uuid4().hex[:8]}_"
+    options = PostgresDurableStackOptions(connection_string=dsn, table_prefix=prefix)
+    handle = await create_durable_stack_postgres(options)
+    run_id = (await handle.store.enqueue("legacy", None, max_attempts=3)).run_id
+    await handle.close_store()
+
+    conn = await asyncpg.connect(dsn)
+    try:
+        runs = f"{prefix}durable_stack_job_runs"
+        migrations = f"{prefix}durable_stack_schema_migrations"
+        await conn.execute(f'alter table "{runs}" drop column lease_token, drop column fencing_token')
+        await conn.execute(f'delete from "{migrations}" where version = 2')
+    finally:
+        await conn.close()
+
+    upgraded = await create_durable_stack_postgres(options)
+    try:
+        claimed = await upgraded.store.claim_due_runs(
+            worker_name="w",
+            batch_size=1,
+            lease_duration=timedelta(seconds=30),
+            now_utc=datetime.now(tz=UTC),
+        )
+        assert [run.run_id for run in claimed] == [run_id]
+        assert claimed[0].fencing_token == 1
+        assert claimed[0].lease_token
+    finally:
+        await upgraded.close_store()

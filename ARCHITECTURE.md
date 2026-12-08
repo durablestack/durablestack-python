@@ -35,8 +35,11 @@
 ## Planned Runtime Semantics (Parity Targets)
 
 1. Run lifecycle states: `pending` -> `leased` -> `succeeded|failed`.
-2. Lease-based distributed claiming and heartbeat extension while executing.
-3. Lease-fenced completion writes.
+2. Lease-based distributed claiming and heartbeat extension while executing. Every claim issues a new
+   `lease_token` and an incremented `fencing_token`.
+3. Lease-fenced renewal and completion writes (guarded by the current `lease_token`).
+4. Lease loss cancels the running attempt: a renewal that finds the lease gone, or a local monotonic
+   deadline (`last confirmed renewal + lease_duration - lease_safety_margin`) enforced on a timer thread.
 4. Retry scheduling with max-attempt terminal behavior.
 5. Recurring materialization with IANA timezone handling and slot uniqueness semantics.
 6. Retention that prunes only terminal runs.
